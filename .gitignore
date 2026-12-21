@@ -1,0 +1,4 @@
+.venv/
+dealer_agent.db
+.streamlit/secrets.toml
+_pycache_/
