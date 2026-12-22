@@ -1,6 +1,9 @@
 import os
+import io
+from datetime import datetime
 import re
 import sqlite3
+import io
 from datetime import date, datetime
 import pandas as pd
 import requests
@@ -9,6 +12,66 @@ import streamlit as st
 st.set_page_config(page_title="Dealer Agent — Final", page_icon="🏢", layout="wide")
 
 DB_PATH = os.getenv("DEALER_DB_PATH", "dealer_agent.db")
+
+# Excel Column Definitions
+PROPERTY_COLUMNS = [
+    "ID",
+    "Property Type",
+    "Purpose",
+    "Size",
+    "Location",
+    "Price",
+    "Contact",
+    "Features",
+    "Created At",
+]
+
+LEAD_COLUMNS = [
+    "ID",
+    "Client Name",
+    "Phone",
+    "Budget PKR",
+    "Preferred Location",
+    "Status",
+    "Notes",
+    "Created At",
+]
+
+
+def dataframe_to_excel_bytes(df: pd.DataFrame, sheet_name: str = "Data") -> bytes:
+    """DataFrame کو Excel (.xlsx) بائٹس میں بدلتا ہے تاکہ ڈاؤن لوڈ ہو سکے۔"""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name=sheet_name)
+    output.seek(0)
+    return output.getvalue()
+
+
+def normalize_excel_df(uploaded_file, expected_columns: list[str]) -> pd.DataFrame | None:
+    """اپلوڈ شدہ Excel فائل پڑھتا ہے، کالم چیک کرتا ہے اور Created At خالی ہو تو موجودہ وقت بھرتا ہے۔"""
+    try:
+        df = pd.read_excel(uploaded_file, engine="openpyxl")
+    except Exception as exc:
+        st.error(f"فائل پڑھنے میں مسئلہ آیا: {exc}")
+        return None
+
+    df.columns = [str(col).strip() for col in df.columns]
+    missing_cols = [col for col in expected_columns if col not in df.columns]
+    if missing_cols:
+        st.error(f"یہ کالمز موجود نہیں ہیں: {', '.join(missing_cols)}")
+        return None
+
+    df = df[expected_columns].copy()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if "Created At" in df.columns:
+        df["Created At"] = (
+            df["Created At"]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+            .replace({"": now_str, "nan": now_str, "None": now_str})
+        )
+    return df
 
 
 def get_secret_or_env(key: str) -> str:
@@ -354,10 +417,10 @@ if USE_SUPABASE and not st.session_state.access_token:
 user_email = (st.session_state.auth_user or {}).get("email") or "Local Dealer"
 st.title("🏢 Dealer Agent (ڈیلر ایجنٹ)")
 db_badge = "Supabase Auth + Cloud DB" if USE_SUPABASE else f"SQLite ({DB_PATH})"
-st.caption(f"User: *{user_email}* | Storage: *{db_badge}*")
+st.caption(f"User: {user_email} | Storage: {db_badge}")
 
 with st.sidebar:
-    st.write(f"👤 *{user_email}*")
+    st.write(f"👤 {user_email}")
     if USE_SUPABASE and st.button("لاگ آؤٹ (Sign Out)"):
         sign_out()
         st.rerun()
@@ -372,6 +435,7 @@ with st.sidebar:
             "5. کمیشن اور بیانہ (Deal Math)",
             "6. بیانہ / کرایہ ڈرافٹ (Docs)",
             "7. بلک امپورٹ (Lead Cleanup)",
+            "8. ایکسل سنک (Excel Import/Export)",
         ],
     )
 
@@ -552,3 +616,84 @@ elif menu == "7. بلک امپورٹ (Lead Cleanup)":
                 if ok:
                     saved += 1
         st.success(f"{saved} پراپرٹیز محفوظ ہو گئیں۔")
+
+# 8. EXCEL SYNCHRONIZATION
+elif menu == "8. ایکسل سنک (Excel Import/Export)":
+    st.subheader("📊 ایکسل فائلز کے ذریعے ڈیٹا امپورٹ اور ایکسپورٹ کریں")
+    
+    tab_prop, tab_leads = st.tabs(["پراپرٹیز (Properties)", "کلائنٹ لیڈز (Client Leads)"])
+
+    with tab_prop:
+        st.markdown("### پراپرٹی انونٹری کا ڈیٹا")
+        prop_df = list_properties()
+        if prop_df is None or prop_df.empty:
+            prop_df = pd.DataFrame(columns=PROPERTY_COLUMNS)
+
+        prop_bytes = dataframe_to_excel_bytes(prop_df, sheet_name="Properties")
+        st.download_button(
+            label="Download Properties Excel",
+            data=prop_bytes,
+            file_name="properties_inventory.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+        prop_file = st.file_uploader(
+            "Upload Properties Excel (.xlsx)",
+            type=["xlsx"],
+            key="up_prop_excel"
+        )
+        if prop_file is not None and st.button("Import Properties"):
+            cleaned_df = normalize_excel_df(prop_file, PROPERTY_COLUMNS)
+            if cleaned_df is not None:
+                saved_count = 0
+                for _, row in cleaned_df.iterrows():
+                    ok, _ = add_property({
+                        "prop_type": str(row.get("Property Type", "House")),
+                        "purpose": str(row.get("Purpose", "For Sale")),
+                        "size": str(row.get("Size", "")),
+                        "location": str(row.get("Location", "")),
+                        "price_pkr": int(row.get("Price", 0)),
+                        "contact": str(row.get("Contact", "")),
+                        "features": str(row.get("Features", "")),
+                    })
+                    if ok:
+                        saved_count += 1
+                st.success(f"{saved_count} پراپرٹی ریکارڈز امپورٹ ہو گئے۔")
+                st.rerun()
+
+    with tab_leads:
+        st.markdown("### کلائنٹ لیڈز کا ڈیٹا")
+        leads_df = list_leads()
+        if leads_df is None or leads_df.empty:
+            leads_df = pd.DataFrame(columns=LEAD_COLUMNS)
+
+        leads_bytes = dataframe_to_excel_bytes(leads_df, sheet_name="Client Leads")
+        st.download_button(
+            label="Download Leads Excel",
+            data=leads_bytes,
+            file_name="client_leads.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+        leads_file = st.file_uploader(
+            "Upload Client Leads Excel (.xlsx)",
+            type=["xlsx"],
+            key="up_leads_excel"
+        )
+        if leads_file is not None and st.button("Import Leads"):
+            cleaned_df = normalize_excel_df(leads_file, LEAD_COLUMNS)
+            if cleaned_df is not None:
+                saved_count = 0
+                for _, row in cleaned_df.iterrows():
+                    ok, _ = add_lead({
+                        "client_name": str(row.get("Client Name", "")),
+                        "phone": str(row.get("Phone", "")),
+                        "budget_pkr": int(row.get("Budget PKR", 0)),
+                        "preferred_location": str(row.get("Preferred Location", "")),
+                        "status": str(row.get("Status", "New")),
+                        "notes": str(row.get("Notes", "")),
+                    })
+                    if ok:
+                        saved_count += 1
+                st.success(f"{saved_count} کلائنٹ لیڈز امپورٹ ہو گئیں۔")
+                st.rerun()
