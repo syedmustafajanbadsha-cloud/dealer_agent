@@ -1,8 +1,9 @@
-import os
-imort re
-import sqlite3
 import io
+import os
+import re
+import sqlite3
 from datetime import date, datetime
+
 import pandas as pd
 import requests
 import streamlit as st
@@ -13,7 +14,6 @@ DB_PATH = os.getenv("DEALER_DB_PATH", "dealer_agent.db")
 
 # Excel Column Definitions
 PROPERTY_COLUMNS = [
-    "ID",
     "Property Type",
     "Purpose",
     "Size",
@@ -21,55 +21,39 @@ PROPERTY_COLUMNS = [
     "Price",
     "Contact",
     "Features",
-    "Created At",
 ]
 
 LEAD_COLUMNS = [
-    "ID",
     "Client Name",
     "Phone",
     "Budget PKR",
     "Preferred Location",
     "Status",
     "Notes",
-    "Created At",
 ]
 
+PROPERTY_EXPORT_COLUMNS = [
+    "id",
+    "prop_type",
+    "purpose",
+    "size",
+    "location",
+    "price_pkr",
+    "contact",
+    "features",
+    "created_at",
+]
 
-def dataframe_to_excel_bytes(df: pd.DataFrame, sheet_name: str = "Data") -> bytes:
-    """DataFrame کو Excel (.xlsx) بائٹس میں بدلتا ہے تاکہ ڈاؤن لوڈ ہو سکے۔"""
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name=sheet_name)
-    output.seek(0)
-    return output.getvalue()
-
-
-def normalize_excel_df(uploaded_file, expected_columns: list[str]) -> pd.DataFrame | None:
-    """اپلوڈ شدہ Excel فائل پڑھتا ہے، کالم چیک کرتا ہے اور Created At خالی ہو تو موجودہ وقت بھرتا ہے۔"""
-    try:
-        df = pd.read_excel(uploaded_file, engine="openpyxl")
-    except Exception as exc:
-        st.error(f"فائل پڑھنے میں مسئلہ آیا: {exc}")
-        return None
-
-    df.columns = [str(col).strip() for col in df.columns]
-    missing_cols = [col for col in expected_columns if col not in df.columns]
-    if missing_cols:
-        st.error(f"یہ کالمز موجود نہیں ہیں: {', '.join(missing_cols)}")
-        return None
-
-    df = df[expected_columns].copy()
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if "Created At" in df.columns:
-        df["Created At"] = (
-            df["Created At"]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-            .replace({"": now_str, "nan": now_str, "None": now_str})
-        )
-    return df
+LEAD_EXPORT_COLUMNS = [
+    "id",
+    "client_name",
+    "phone",
+    "budget_pkr",
+    "preferred_location",
+    "status",
+    "notes",
+    "created_at",
+]
 
 
 def get_secret_or_env(key: str) -> str:
@@ -86,19 +70,54 @@ SUPABASE_KEY = get_secret_or_env("SUPABASE_KEY")
 USE_SUPABASE = bool(SUPABASE_URL and SUPABASE_KEY)
 
 
+def parse_int_safe(value, default: int = 0) -> int:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return default
+    digits = re.sub(r"[^\d]", "", str(value))
+    return int(digits) if digits else default
+
+
+def dataframe_to_excel_bytes(df: pd.DataFrame, sheet_name: str = "Data") -> bytes:
+    """DataFrame کو Excel (.xlsx) بائٹس میں بدلتا ہے تاکہ ڈاؤن لوڈ ہو سکے۔"""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name=sheet_name)
+    output.seek(0)
+    return output.getvalue()
+
+
+def normalize_excel_df(uploaded_file, expected_columns: list[str]) -> pd.DataFrame | None:
+    """اپلوڈ شدہ Excel فائل پڑھتا ہے اور ضروری کالمز کی تصدیق کرتا ہے۔"""
+    try:
+        df = pd.read_excel(uploaded_file, engine="openpyxl")
+    except Exception as exc:
+        st.error(f"فائل پڑھنے میں مسئلہ آیا: {exc}")
+        return None
+
+    df.columns = [str(col).strip() for col in df.columns]
+    # اگر پرانی شیٹ میں ID یا Created At ہو تو نظر انداز کر کے باقی کالمز چیک ہوں گے
+    missing_cols = [col for col in expected_columns if col not in df.columns]
+    if missing_cols:
+        st.error(f"یہ کالمز موجود نہیں ہیں: {', '.join(missing_cols)}")
+        return None
+
+    return df[expected_columns].copy()
+
+
 # ---------------------------------------------------------
 # SESSION STATE INIT
 # ---------------------------------------------------------
-if "auth_user" not in st.session_state:
-    st.session_state.auth_user = None
-if "access_token" not in st.session_state:
-    st.session_state.access_token = None
-if "refresh_token" not in st.session_state:
-    st.session_state.refresh_token = None
+for key, default in {
+    "auth_user": None,
+    "access_token": None,
+    "refresh_token": None,
+}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 
 # ---------------------------------------------------------
-# SQLITE FALLBACK INIT
+# SQLITE FALLBACK INIT (ONLY WHEN SUPABASE IS NOT CONFIGURED)
 # ---------------------------------------------------------
 def init_sqlite() -> None:
     with sqlite3.connect(DB_PATH) as conn:
@@ -134,17 +153,23 @@ def init_sqlite() -> None:
         conn.commit()
 
 
-init_sqlite()
+if not USE_SUPABASE:
+    init_sqlite()
 
 
 # ---------------------------------------------------------
-# SUPABASE AUTH (SIGN UP / SIGN IN / SIGN OUT)
+# SUPABASE AUTH (SIGN UP / SIGN IN / SIGN OUT / REFRESH)
 # ---------------------------------------------------------
 def auth_headers() -> dict:
     return {
         "apikey": SUPABASE_KEY,
         "Content-Type": "application/json",
     }
+
+
+def current_user_id() -> str | None:
+    user = st.session_state.auth_user or {}
+    return user.get("id")
 
 
 def supabase_sign_up(email: str, password: str) -> tuple[bool, str]:
@@ -163,7 +188,7 @@ def supabase_sign_up(email: str, password: str) -> tuple[bool, str]:
                 st.session_state.refresh_token = session.get("refresh_token")
                 st.session_state.auth_user = data.get("user") or {"email": email}
                 return True, "اکاؤنٹ بن گیا اور آپ لاگ ان ہو چکے ہیں۔"
-            return True, "اکاؤنٹ بن گیا۔ اگر ای میل کنفرمیشن آن ہے تو ان باکس چیک کریں، پھر لاگ ان کریں۔"
+            return True, "اکاؤنٹ بن گیا۔ ای میل کنفرم کریں اور پھر لاگ ان کریں۔"
         msg = data.get("msg") or data.get("error_description") or res.text
         return False, f"سائن اپ ناکام: {msg}"
     except Exception as exc:
@@ -207,7 +232,9 @@ def sign_out() -> None:
 
 
 def _sb_db_headers() -> dict:
-    bearer = st.session_state.access_token or SUPABASE_KEY
+    bearer = st.session_state.access_token
+    if not bearer:
+        raise RuntimeError("Authenticated session missing.")
     return {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {bearer}",
@@ -220,13 +247,20 @@ def _sb_db_headers() -> dict:
 # DATABASE LAYER (Supabase Auth RLS + SQLite Fallback)
 # ---------------------------------------------------------
 def add_property(record: dict) -> tuple[bool, str]:
-    record = {**record, "created_at": datetime.utcnow().isoformat()}
+    payload = {
+        **record,
+        "price_pkr": parse_int_safe(record.get("price_pkr", 0)),
+        "created_at": datetime.utcnow().isoformat(),
+    }
     if USE_SUPABASE:
+        uid = current_user_id()
+        if uid:
+            payload["owner_id"] = uid
         try:
             res = requests.post(
                 f"{SUPABASE_URL}/rest/v1/properties",
                 headers=_sb_db_headers(),
-                json=record,
+                json=payload,
                 timeout=15,
             )
             if res.status_code in (200, 201):
@@ -241,14 +275,56 @@ def add_property(record: dict) -> tuple[bool, str]:
             INSERT INTO properties (prop_type, purpose, size, location, price_pkr, contact, features, created_at)
             VALUES (:prop_type, :purpose, :size, :location, :price_pkr, :contact, :features, :created_at)
             """,
-            record,
+            payload,
         )
         conn.commit()
     return True, "SQLite میں پراپرٹی محفوظ ہو گئی۔"
 
 
+def add_properties_bulk(records: list[dict]) -> tuple[int, str]:
+    if not records:
+        return 0, "کوئی ریکارڈ نہیں ملا۔"
+    now_iso = datetime.utcnow().isoformat()
+    uid = current_user_id()
+    cleaned = []
+    for r in records:
+        item = {
+            "prop_type": str(r.get("prop_type", "House")).strip() or "House",
+            "purpose": str(r.get("purpose", "For Sale")).strip() or "For Sale",
+            "size": str(r.get("size", "")).strip(),
+            "location": str(r.get("location", "")).strip(),
+            "price_pkr": parse_int_safe(r.get("price_pkr", 0)),
+            "contact": str(r.get("contact", "")).strip(),
+            "features": str(r.get("features", "")).strip(),
+            "created_at": now_iso,
+        }
+        if USE_SUPABASE and uid:
+            item["owner_id"] = uid
+        cleaned.append(item)
+
+    if USE_SUPABASE:
+        try:
+            res = requests.post(
+                f"{SUPABASE_URL}/rest/v1/properties",
+                headers=_sb_db_headers(),
+                json=cleaned,
+                timeout=30,
+            )
+            if res.status_code in (200, 201):
+                return len(cleaned), f"{len(cleaned)} پراپرٹیز Supabase میں امپورٹ ہو گئیں۔"
+            return 0, f"Supabase bulk error ({res.status_code}): {res.text}"
+        except Exception as exc:
+            return 0, f"Supabase bulk request failed: {exc}"
+
+    saved = 0
+    for item in cleaned:
+        ok, _ = add_property(item)
+        if ok:
+            saved += 1
+    return saved, f"{saved} پراپرٹیز محفوظ ہو گئیں۔"
+
+
 def list_properties() -> pd.DataFrame:
-    cols = ["id", "prop_type", "purpose", "size", "location", "price_pkr", "contact", "features", "created_at"]
     if USE_SUPABASE:
         try:
             res = requests.get(
@@ -258,39 +334,55 @@ def list_properties() -> pd.DataFrame:
             )
             if res.status_code == 200:
                 data = res.json()
-                return pd.DataFrame(data, columns=cols) if data else pd.DataFrame(columns=cols)
-        except Exception:
-            pass
+                if not data:
+                    return pd.DataFrame(columns=PROPERTY_EXPORT_COLUMNS)
+                df = pd.DataFrame(data)
+                return df
+            st.error(f"پراپرٹیز لوڈ نہیں ہو سکیں ({res.status_code}): {res.text}")
+            return pd.DataFrame(columns=PROPERTY_EXPORT_COLUMNS)
+        except Exception as exc:
+            st.error(f"Supabase read error: {exc}")
+            return pd.DataFrame(columns=PROPERTY_EXPORT_COLUMNS)
 
     with sqlite3.connect(DB_PATH) as conn:
         df = pd.read_sql_query("SELECT * FROM properties ORDER BY id DESC", conn)
-    return df if not df.empty else pd.DataFrame(columns=cols)
+    return df if not df.empty else pd.DataFrame(columns=PROPERTY_EXPORT_COLUMNS)
 
 
-def delete_property(prop_id: int) -> None:
+def delete_property(prop_id: int) -> tuple[bool, str]:
     if USE_SUPABASE:
         try:
-            requests.delete(
+            res = requests.delete(
                 f"{SUPABASE_URL}/rest/v1/properties?id=eq.{int(prop_id)}",
                 headers=_sb_db_headers(),
                 timeout=15,
             )
-            return
-        except Exception:
-            pass
+            if res.status_code in (200, 204):
+                return True, "پراپرٹی حذف ہو گئی۔"
+            return False, f"حذف نہیں ہو سکی ({res.status_code}): {res.text}"
+        except Exception as exc:
+            return False, f"Delete error: {exc}"
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM properties WHERE id = ?", (int(prop_id),))
         conn.commit()
+    return True, "پراپرٹی حذف ہو گئی۔"
 
 
 def add_lead(record: dict) -> tuple[bool, str]:
-    record = {**record, "created_at": datetime.utcnow().isoformat()}
+    payload = {
+        **record,
+        "budget_pkr": parse_int_safe(record.get("budget_pkr", 0)),
+        "created_at": datetime.utcnow().isoformat(),
+    }
     if USE_SUPABASE:
+        uid = current_user_id()
+        if uid:
+            payload["owner_id"] = uid
         try:
             res = requests.post(
                 f"{SUPABASE_URL}/rest/v1/leads",
                 headers=_sb_db_headers(),
-                json=record,
+                json=payload,
                 timeout=15,
             )
             if res.status_code in (200, 201):
@@ -305,14 +397,55 @@ def add_lead(record: dict) -> tuple[bool, str]:
             INSERT INTO leads (client_name, phone, budget_pkr, preferred_location, status, notes, created_at)
             VALUES (:client_name, :phone, :budget_pkr, :preferred_location, :status, :notes, :created_at)
             """,
-            record,
+            payload,
         )
         conn.commit()
     return True, "SQLite میں لیڈ محفوظ ہو گئی۔"
 
 
+def add_leads_bulk(records: list[dict]) -> tuple[int, str]:
+    if not records:
+        return 0, "کوئی لیڈ نہیں ملی۔"
+    now_iso = datetime.utcnow().isoformat()
+    uid = current_user_id()
+    cleaned = []
+    for r in records:
+        item = {
+            "client_name": str(r.get("client_name", "")).strip(),
+            "phone": str(r.get("phone", "")).strip(),
+            "budget_pkr": parse_int_safe(r.get("budget_pkr", 0)),
+            "preferred_location": str(r.get("preferred_location", "")).strip(),
+            "status": str(r.get("status", "New")).strip() or "New",
+            "notes": str(r.get("notes", "")).strip(),
+            "created_at": now_iso,
+        }
+        if USE_SUPABASE and uid:
+            item["owner_id"] = uid
+        cleaned.append(item)
+
+    if USE_SUPABASE:
+        try:
+            res = requests.post(
+                f"{SUPABASE_URL}/rest/v1/leads",
+                headers=_sb_db_headers(),
+                json=cleaned,
+                timeout=30,
+            )
+            if res.status_code in (200, 201):
+                return len(cleaned), f"{len(cleaned)} لیڈز Supabase میں امپورٹ ہو گئیں۔"
+            return 0, f"Supabase bulk error ({res.status_code}): {res.text}"
+        except Exception as exc:
+            return 0, f"Supabase bulk request failed: {exc}"
+
+    saved = 0
+    for item in cleaned:
+        ok, _ = add_lead(item)
+        if ok:
+            saved += 1
+    return saved, f"{saved} لیڈز محفوظ ہو گئیں۔"
+
+
 def list_leads() -> pd.DataFrame:
-    cols = ["id", "client_name", "phone", "budget_pkr", "preferred_location", "status", "notes", "created_at"]
     if USE_SUPABASE:
         try:
             res = requests.get(
@@ -322,46 +455,55 @@ def list_leads() -> pd.DataFrame:
             )
             if res.status_code == 200:
                 data = res.json()
-                return pd.DataFrame(data, columns=cols) if data else pd.DataFrame(columns=cols)
-        except Exception:
-            pass
+                return pd.DataFrame(data) if data else pd.DataFrame(columns=LEAD_EXPORT_COLUMNS)
+            st.error(f"لیڈز لوڈ نہیں ہو سکیں ({res.status_code}): {res.text}")
+            return pd.DataFrame(columns=LEAD_EXPORT_COLUMNS)
+        except Exception as exc:
+            st.error(f"Supabase read error: {exc}")
+            return pd.DataFrame(columns=LEAD_EXPORT_COLUMNS)
 
     with sqlite3.connect(DB_PATH) as conn:
         df = pd.read_sql_query("SELECT * FROM leads ORDER BY id DESC", conn)
-    return df if not df.empty else pd.DataFrame(columns=cols)
+    return df if not df.empty else pd.DataFrame(columns=LEAD_EXPORT_COLUMNS)
 
 
-def update_lead_status(lead_id: int, status: str) -> None:
+def update_lead_status(lead_id: int, status: str) -> tuple[bool, str]:
     if USE_SUPABASE:
         try:
-            requests.patch(
+            res = requests.patch(
                 f"{SUPABASE_URL}/rest/v1/leads?id=eq.{int(lead_id)}",
                 headers=_sb_db_headers(),
                 json={"status": status},
                 timeout=15,
             )
-            return
-        except Exception:
-            pass
+            if res.status_code in (200, 204):
+                return True, "اسٹیٹس اپڈیٹ ہو گیا۔"
+            return False, f"اپڈیٹ ناکام ({res.status_code}): {res.text}"
+        except Exception as exc:
+            return False, f"Update error: {exc}"
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("UPDATE leads SET status = ? WHERE id = ?", (status, int(lead_id)))
         conn.commit()
+    return True, "اسٹیٹس اپڈیٹ ہو گیا۔"
 
 
-def delete_lead(lead_id: int) -> None:
+def delete_lead(lead_id: int) -> tuple[bool, str]:
     if USE_SUPABASE:
         try:
-            requests.delete(
+            res = requests.delete(
                 f"{SUPABASE_URL}/rest/v1/leads?id=eq.{int(lead_id)}",
                 headers=_sb_db_headers(),
                 timeout=15,
             )
-            return
-        except Exception:
-            pass
+            if res.status_code in (200, 204):
+                return True, "لیڈ حذف ہو گئی۔"
+            return False, f"حذف نہیں ہو سکی ({res.status_code}): {res.text}"
+        except Exception as exc:
+            return False, f"Delete error: {exc}"
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM leads WHERE id = ?", (int(lead_id),))
         conn.commit()
+    return True, "لیڈ حذف ہو گئی۔"
 
 
 # ---------------------------------------------------------
@@ -478,7 +620,8 @@ if menu == "1. پراپرٹیز (Inventory DB)":
 
         del_id = st.number_input("حذف کرنے کے لیے Property ID", min_value=1, step=1, key="del_prop_id")
         if st.button("پراپرٹی حذف کریں"):
-            delete_property(int(del_id))
+            ok, msg = delete_property(int(del_id))
+            (st.success if ok else st.error)(msg)
             st.rerun()
 
 # 2. CLIENT LEADS DB
@@ -522,12 +665,14 @@ elif menu == "2. کلائنٹ لیڈز (Leads DB)":
         upd_id = c_upd1.number_input("Lead ID", min_value=1, step=1, key="upd_lead_id")
         new_status = c_upd2.selectbox("نیا اسٹیٹس", ["New", "Visit Scheduled", "Negotiation", "Closed", "Lost"])
         if c_upd3.button("اسٹیٹس اپڈیٹ کریں"):
-            update_lead_status(int(upd_id), new_status)
+            ok, msg = update_lead_status(int(upd_id), new_status)
+            (st.success if ok else st.error)(msg)
             st.rerun()
 
         del_lead_id = st.number_input("حذف کرنے کے لیے Lead ID", min_value=1, step=1, key="del_lead_id")
         if st.button("لیڈ حذف کریں"):
-            delete_lead(int(del_lead_id))
+            ok, msg = delete_lead(int(del_lead_id))
+            (st.success if ok else st.error)(msg)
             st.rerun()
 
 # 3. SMART MATCHING
@@ -539,9 +684,10 @@ elif menu == "3. اسمارٹ میچنگ (Budget Match)":
     else:
         max_budget = st.number_input("زیادہ سے زیادہ بجٹ (PKR)", min_value=0, value=30000000, step=500000)
         loc_filter = st.text_input("لوکیشن فلٹر (اختیاری)", "")
-        matched = props_df[props_df["price_pkr"] <= max_budget]
-        if loc_filter.strip():
-            matched = matched[matched["location"].str.contains(loc_filter.strip(), case=False, na=False)]
+        prices = pd.to_numeric(props_df.get("price_pkr", 0), errors="coerce").fillna(0)
+        matched = props_df[prices <= max_budget]
+        if loc_filter.strip() and "location" in matched.columns:
+            matched = matched[matched["location"].astype(str).str.contains(loc_filter.strip(), case=False, na=False)]
         st.success(f"{len(matched)} پراپرٹیز میچ ہوئیں۔")
         st.dataframe(matched, width="stretch")
 
@@ -595,38 +741,32 @@ elif menu == "7. بلک امپورٹ (Lead Cleanup)":
         height=120,
     )
     if st.button("DB میں امپورٹ کریں"):
-        saved = 0
+        batch = []
         for line in raw.strip().splitlines():
             parts = [p.strip() for p in re.split(r"[|,]", line)]
             if len(parts) >= 5:
-                price_num = int(re.sub(r"[^\d]", "", parts[4]) or 0)
-                ok, _ = add_property(
+                batch.append(
                     {
                         "prop_type": parts[0] or "House",
                         "purpose": parts[1] or "For Sale",
                         "size": parts[2] or "5 Marla",
                         "location": parts[3] or "Islamabad",
-                        "price_pkr": price_num,
+                        "price_pkr": parse_int_safe(parts[4]),
                         "contact": parts[5] if len(parts) > 5 else "",
                         "features": "",
                     }
                 )
-                if ok:
-                    saved += 1
-        st.success(f"{saved} پراپرٹیز محفوظ ہو گئیں۔")
+        saved, msg = add_properties_bulk(batch)
+        (st.success if saved else st.error)(msg)
 
 # 8. EXCEL SYNCHRONIZATION
 elif menu == "8. ایکسل سنک (Excel Import/Export)":
     st.subheader("📊 ایکسل فائلز کے ذریعے ڈیٹا امپورٹ اور ایکسپورٹ کریں")
-    
     tab_prop, tab_leads = st.tabs(["پراپرٹیز (Properties)", "کلائنٹ لیڈز (Client Leads)"])
 
     with tab_prop:
         st.markdown("### پراپرٹی انونٹری کا ڈیٹا")
         prop_df = list_properties()
-        if prop_df is None or prop_df.empty:
-            prop_df = pd.DataFrame(columns=PROPERTY_COLUMNS)
-
         prop_bytes = dataframe_to_excel_bytes(prop_df, sheet_name="Properties")
         st.download_button(
             label="Download Properties Excel",
@@ -635,36 +775,30 @@ elif menu == "8. ایکسل سنک (Excel Import/Export)":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-        prop_file = st.file_uploader(
-            "Upload Properties Excel (.xlsx)",
-            type=["xlsx"],
-            key="up_prop_excel"
-        )
+        prop_file = st.file_uploader("Upload Properties Excel (.xlsx)", type=["xlsx"], key="up_prop_excel")
         if prop_file is not None and st.button("Import Properties"):
             cleaned_df = normalize_excel_df(prop_file, PROPERTY_COLUMNS)
             if cleaned_df is not None:
-                saved_count = 0
-                for _, row in cleaned_df.iterrows():
-                    ok, _ = add_property({
-                        "prop_type": str(row.get("Property Type", "House")),
-                        "purpose": str(row.get("Purpose", "For Sale")),
-                        "size": str(row.get("Size", "")),
-                        "location": str(row.get("Location", "")),
-                        "price_pkr": int(row.get("Price", 0)),
-                        "contact": str(row.get("Contact", "")),
-                        "features": str(row.get("Features", "")),
-                    })
-                    if ok:
-                        saved_count += 1
-                st.success(f"{saved_count} پراپرٹی ریکارڈز امپورٹ ہو گئے۔")
-                st.rerun()
+                records = [
+                    {
+                        "prop_type": row["Property Type"],
+                        "purpose": row["Purpose"],
+                        "size": row["Size"],
+                        "location": row["Location"],
+                        "price_pkr": row["Price"],
+                        "contact": row["Contact"],
+                        "features": row["Features"],
+                    }
+                    for _, row in cleaned_df.iterrows()
+                ]
+                saved_count, msg = add_properties_bulk(records)
+                (st.success if saved_count else st.error)(msg)
+                if saved_count:
+                    st.rerun()
 
     with tab_leads:
         st.markdown("### کلائنٹ لیڈز کا ڈیٹا")
         leads_df = list_leads()
-        if leads_df is None or leads_df.empty:
-            leads_df = pd.DataFrame(columns=LEAD_COLUMNS)
-
         leads_bytes = dataframe_to_excel_bytes(leads_df, sheet_name="Client Leads")
         st.download_button(
             label="Download Leads Excel",
@@ -673,25 +807,22 @@ elif menu == "8. ایکسل سنک (Excel Import/Export)":
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-        leads_file = st.file_uploader(
-            "Upload Client Leads Excel (.xlsx)",
-            type=["xlsx"],
-            key="up_leads_excel"
-        )
+        leads_file = st.file_uploader("Upload Client Leads Excel (.xlsx)", type=["xlsx"], key="up_leads_excel")
         if leads_file is not None and st.button("Import Leads"):
             cleaned_df = normalize_excel_df(leads_file, LEAD_COLUMNS)
             if cleaned_df is not None:
-                saved_count = 0
-                for _, row in cleaned_df.iterrows():
-                    ok, _ = add_lead({
-                        "client_name": str(row.get("Client Name", "")),
-                        "phone": str(row.get("Phone", "")),
-                        "budget_pkr": int(row.get("Budget PKR", 0)),
-                        "preferred_location": str(row.get("Preferred Location", "")),
-                        "status": str(row.get("Status", "New")),
-                        "notes": str(row.get("Notes", "")),
-                    })
-                    if ok:
-                        saved_count += 1
-                st.success(f"{saved_count} کلائنٹ لیڈز امپورٹ ہو گئیں۔")
-                st.rerun()
+                records = [
+                    {
+                        "client_name": row["Client Name"],
+                        "phone": row["Phone"],
+                        "budget_pkr": row["Budget PKR"],
+                        "preferred_location": row["Preferred Location"],
+                        "status": row["Status"],
+                        "notes": row["Notes"],
+                    }
+                    for _, row in cleaned_df.iterrows()
+                ]
+                saved_count, msg = add_leads_bulk(records)
+                (st.success if saved_count else st.error)(msg)
+                if saved_count:
+                    st.rerun()
